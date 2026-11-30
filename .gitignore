@@ -3,9 +3,29 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# Temporary and local subtitles/transcripts
+# Temporary, backup, and local subtitle/transcript files
 *.srt
+*.vtt
 *.json
+*.bak
+*_client.txt
+
+# Local working media files
+*.mp3
+*.mp4
+*.mov
+*.mkv
+*.wav
+*.m4a
+*.aac
+*.flac
+*.ogg
+*.mts
+*.m2ts
+*.MTS
+*.M2TS
+*.avi
+*.webm
 
 # OS generated files
 .DS_Store
