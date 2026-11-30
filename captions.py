@@ -1,11 +1,13 @@
 """
-captions.py — unified caption tool
+captions.py — unified caption and Premiere Pro transcript tool
 
 Commands:
-  transcribe  <audio-or-video> [--model large-v3-turbo]
+  transcribe  <audio-or-video> [more-files ...] [--txt] [--model large-v3-turbo]
   models      [--model large-v3-turbo]
   to-premiere <transcript.srt|timeline.txt|transcript.json>
   apply-edits <audio.json> <edited_plain.txt>
+
+Run `captions.py <command> --help` for command-specific options.
 """
 
 import difflib
@@ -340,13 +342,12 @@ COMMANDS = {
 }
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
-        print(__doc__)
-        print("Commands:")
-        print("  transcribe  <audio-or-video> [--model large-v3-turbo]")
-        print("  models      [--model large-v3-turbo]")
-        print("  to-premiere <transcript.srt|timeline.txt|transcript.json>")
-        print("  apply-edits <audio.json> <edited_plain.txt>")
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0 if len(sys.argv) >= 2 else 1)
+    if sys.argv[1] not in COMMANDS:
+        print(f"Unknown command: {sys.argv[1]}\n", file=sys.stderr)
+        print(__doc__.strip(), file=sys.stderr)
         sys.exit(1)
 
     COMMANDS[sys.argv[1]](sys.argv[2:])

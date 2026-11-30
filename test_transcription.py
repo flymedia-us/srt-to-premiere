@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -11,8 +12,9 @@ from unittest.mock import Mock, patch
 from model_cache import (ModelSource, cache_roots, converted_model_path, discover_models,
                          macwhisper_models, resolve_model)
 from transcribe_cli import cmd_models, cmd_transcribe
+from transcript_io import parse_timestamped_text
 from transcription import (TimedWord, Transcription, parse_cpp, parse_macwhisper,
-                           premiere_transcript, render_srt, srt_timestamp, transcribe)
+                           premiere_transcript, render_srt, render_txt, srt_timestamp, transcribe, validate_media)
 
 
 class ModelCacheTests(unittest.TestCase):
@@ -304,6 +306,32 @@ class TranscriptionTests(unittest.TestCase):
         self.assertIn("00:00:00,200 --> 00:00:00,200\nworld.", render_srt(data))
         self.assertIn("Hello world.", render_srt(data, word_level=False))
 
+    def test_plain_txt_joins_short_segments_and_breaks_on_pauses_and_speakers(self):
+        result = Transcription([
+            TimedWord("Hello", 0, 0.1), TimedWord("world.", 0.2, 0.4),
+            TimedWord("Another", 0.5, 0.6), TimedWord("sentence.", 0.6, 0.8),
+            TimedWord("After", 3, 3.1), TimedWord("a", 3.1, 3.2), TimedWord("pause.", 3.2, 3.5),
+            TimedWord("New", 3.5, 3.6, speaker="Alice"), TimedWord("speaker.", 3.6, 4, speaker="Alice"),
+        ], "en")
+        data = premiere_transcript(result)
+        self.assertEqual(render_txt(data), "Hello world. Another sentence.\n\nAfter a pause.\n\nNew speaker.\n")
+
+    def test_plain_txt_long_paragraphs_break_at_sentence_endings(self):
+        texts = ["word"] * 84 + ['end.”'] + ["more"] * 9 + ["done."]
+        result = Transcription([TimedWord(text, index, index + 0.5) for index, text in enumerate(texts)], "en")
+        data = premiere_transcript(result)
+        before = json.dumps(data)
+        paragraphs = render_txt(data).strip().split("\n\n")
+        self.assertEqual([len(paragraph.split()) for paragraph in paragraphs], [85, 10])
+        self.assertEqual(" ".join(paragraphs), " ".join(texts))
+        self.assertEqual(json.dumps(data), before)
+
+    def test_plain_txt_bounds_unpunctuated_paragraphs(self):
+        data = premiere_transcript(Transcription([
+            TimedWord("word", index, index + 0.5) for index in range(125)
+        ], "en"))
+        self.assertEqual([len(paragraph.split()) for paragraph in render_txt(data).split("\n\n")], [120, 5])
+
     def test_macwhisper_command_uses_local_model_and_safe_argument_vector(self):
         source = ModelSource("macwhisper", "whisperkit:openai_whisper-small", "small", "MacWhisper")
         result = subprocess.CompletedProcess([], 0, stdout=json.dumps({"segments": [{"words": [{"text": "Hi", "start": 0, "end": 100}]}]}))
@@ -315,19 +343,197 @@ class TranscriptionTests(unittest.TestCase):
 
 
 class TranscribeCLITests(unittest.TestCase):
+    def test_batch_mts_exports_use_each_basename_and_independent_timings(self):
+        with tempfile.TemporaryDirectory(prefix="batch with spaces ") as directory:
+            root = Path(directory)
+            inputs = [root / f"{number:05d}.MTS" for number in range(89, 83, -1)]
+            for media in inputs:
+                media.write_bytes(b"fixture")
+            results = [Transcription([TimedWord(media.stem + ".", 0.02, 0.5)], "en") for media in inputs]
+            with patch("transcribe_cli.validate_media") as validate, patch("transcribe_cli.macwhisper_models", return_value=[]), patch("transcribe_cli.resolve_model") as resolve, patch("transcribe_cli.transcribe", side_effect=results) as run, contextlib.redirect_stdout(io.StringIO()):
+                cmd_transcribe([str(media) for media in inputs])
+            resolve.assert_called_once()
+            self.assertEqual([call.args[0] for call in validate.call_args_list], [media.resolve() for media in inputs])
+            self.assertEqual([call.args[1] for call in run.call_args_list], [media.resolve() for media in inputs])
+            for media in inputs:
+                data = json.loads(media.with_suffix(".json").read_text())
+                word = data["segments"][0]["words"][0]
+                self.assertEqual((word["text"], word["start"]), (media.stem + ".", 0.02))
+                cues, _ = parse_timestamped_text(media.with_suffix(".srt").read_text())
+                self.assertEqual([(cue.text, cue.start, cue.end) for cue in cues], [(media.stem + ".", 0.02, 0.5)])
+
+    def test_batch_output_directory_applies_all_export_flags_to_each_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inputs = [root / "one.MTS", root / "two.mp4"]
+            for media in inputs:
+                media.write_bytes(b"fixture")
+            result = Transcription([TimedWord("Hi.", 0, 1)], "en")
+            with patch("transcribe_cli.validate_media"), patch("transcribe_cli.macwhisper_models", return_value=[]), patch("transcribe_cli.resolve_model"), patch("transcribe_cli.transcribe", return_value=result), contextlib.redirect_stdout(io.StringIO()):
+                cmd_transcribe([str(media) for media in inputs] + ["--txt", "--word-srt", "--client-txt", "-o", str(root / "exports")])
+            expected = {media.stem + suffix for media in inputs for suffix in (".json", ".srt", ".txt", "_words.srt", "_client.txt")}
+            self.assertEqual({path.name for path in (root / "exports").iterdir()}, expected)
+
+    def test_batch_rejects_unsafe_outputs_before_transcription(self):
+        for scenario in ("json-target", "same-stem", "shared-directory", "duplicate", "optional-collision", "input-overwrite", "existing", "missing", "no-audio"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                first = root / "clip.MTS"
+                second = root / "other.MTS"
+                flags = []
+                if scenario == "json-target":
+                    flags = ["-o", str(root / "output.json")]
+                elif scenario == "same-stem":
+                    second = root / "clip.mp4"
+                    flags = ["--overwrite"]
+                elif scenario == "shared-directory":
+                    second = root / "other folder" / "clip.MTS"
+                    second.parent.mkdir()
+                    flags = ["-o", str(root / "exports"), "--overwrite"]
+                elif scenario == "duplicate":
+                    second = first
+                    flags = ["--overwrite"]
+                elif scenario == "optional-collision":
+                    second = root / "clip_words.MTS"
+                    flags = ["--word-srt", "--overwrite"]
+                elif scenario == "input-overwrite":
+                    second = root / "clip.srt"
+                    flags = ["--overwrite"]
+                first.write_bytes(b"fixture")
+                if scenario != "missing":
+                    second.write_bytes(b"fixture")
+                if scenario == "existing":
+                    second.with_suffix(".srt").write_text("keep this")
+                validation = [None, ValueError("Media has no audio track")] if scenario == "no-audio" else None
+                with patch("transcribe_cli.validate_media", side_effect=validation), patch("transcribe_cli.resolve_model") as resolve, patch("transcribe_cli.transcribe") as run, contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                    cmd_transcribe([str(first), str(second)] + flags)
+                self.assertEqual(error.exception.code, 2)
+                resolve.assert_not_called()
+                run.assert_not_called()
+                self.assertFalse(first.with_suffix(".json").exists())
+                self.assertEqual(first.read_bytes(), b"fixture")
+
+    def test_batch_continues_after_inference_failure_and_returns_nonzero(self):
+        with tempfile.TemporaryDirectory() as directory:
+            inputs = [Path(directory) / f"{number}.MTS" for number in range(3)]
+            for media in inputs:
+                media.write_bytes(b"fixture")
+            result = Transcription([TimedWord("Hi.", 0, 1)], "en")
+            output, errors = io.StringIO(), io.StringIO()
+            with patch("transcribe_cli.validate_media"), patch("transcribe_cli.macwhisper_models", return_value=[]), patch("transcribe_cli.resolve_model"), patch("transcribe_cli.transcribe", side_effect=[result, RuntimeError("engine failed"), result]) as run, contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors), self.assertRaises(SystemExit) as error:
+                cmd_transcribe([str(media) for media in inputs])
+            self.assertEqual(error.exception.code, 2)
+            self.assertEqual(run.call_count, 3)
+            self.assertIn(str(inputs[1]), errors.getvalue())
+            self.assertIn("2/3 files succeeded, 1 failed", output.getvalue())
+            for media in (inputs[0], inputs[2]):
+                self.assertTrue(media.with_suffix(".json").is_file())
+                self.assertTrue(media.with_suffix(".srt").is_file())
+            self.assertFalse(inputs[1].with_suffix(".json").exists())
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "FFmpeg is needed to generate an MTS fixture")
+    def test_real_mts_ac3_audio_decodes_and_exports_in_batch(self):
+        try:
+            import av
+            from faster_whisper.audio import decode_audio
+        except ImportError:
+            self.skipTest("Transcription dependencies are needed for MTS decoding")
+        with tempfile.TemporaryDirectory(prefix="mts with spaces ") as directory:
+            root = Path(directory)
+            inputs = [root / "00089.MTS", root / "00088.m2ts"]
+            for media in inputs:
+                subprocess.run([shutil.which("ffmpeg"), "-nostdin", "-v", "error", "-f", "lavfi",
+                                "-i", "sine=frequency=440:duration=0.3", "-ar", "48000",
+                                "-c:a", "ac3", "-f", "mpegts", str(media)], check=True)
+
+            def recognize(source, media, **kwargs):
+                audio = decode_audio(str(media))
+                self.assertGreater(len(audio), 4000)
+                return Transcription([TimedWord("Decoded.", 0, 0.3)], "en")
+
+            with patch("transcribe_cli.macwhisper_models", return_value=[]), patch("transcribe_cli.resolve_model"), patch("transcribe_cli.transcribe", side_effect=recognize), contextlib.redirect_stdout(io.StringIO()):
+                cmd_transcribe([str(media) for media in inputs])
+            for media in inputs:
+                validate_media(media)
+                self.assertEqual(json.loads(media.with_suffix(".json").read_text())["language"], "en-us")
+                self.assertIn("Decoded.", media.with_suffix(".srt").read_text())
+
+    def test_default_exports_standard_srt_and_precise_json_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            media = Path(directory) / "video.mp4"
+            media.write_bytes(b"fixture")
+            result = Transcription([TimedWord("Hello", 0.02, 0.08, 0.9), TimedWord("world.", 0.2, 0.2, 0.8)], "en")
+            with patch("transcribe_cli.validate_media"), patch("transcribe_cli.macwhisper_models", return_value=[]), patch("transcribe_cli.resolve_model") as resolve, patch("transcribe_cli.transcribe", return_value=result) as run, contextlib.redirect_stdout(io.StringIO()):
+                cmd_transcribe([str(media)])
+            self.assertEqual(resolve.call_args.args[:2], ("large-v3-turbo", "auto"))
+            run.assert_called_once()
+            data = json.loads(media.with_suffix(".json").read_text())
+            words = [word for segment in data["segments"] for word in segment["words"]]
+            self.assertEqual([(word["text"], word["start"], word["duration"]) for word in words],
+                             [("Hello", 0.02, 0.06), ("world.", 0.2, 0.0)])
+            cues, _ = parse_timestamped_text(media.with_suffix(".srt").read_text())
+            self.assertEqual([(cue.text, cue.start, cue.end) for cue in cues], [("Hello world.", 0.02, 0.2)])
+            self.assertFalse(media.with_suffix(".txt").exists())
+            self.assertFalse(media.with_name("video_words.srt").exists())
+            self.assertFalse(media.with_name("video_client.txt").exists())
+
     def test_end_to_end_exports_and_model_resolution_without_loading_real_weights(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             media = root / "video.mp4"
             media.write_bytes(b"fixture")
-            result = Transcription([TimedWord("Hi.", 0.02, 0.08)], "de")
+            result = Transcription([TimedWord("Hallo", 0.02, 0.08), TimedWord("Welt.", 0.1, 0.2),
+                                    TimedWord("Weiter.", 3, 3.5)], "de")
             with patch("transcribe_cli.validate_media"), patch("transcribe_cli.macwhisper_models", return_value=[]), patch("transcribe_cli.resolve_model") as resolve, patch("transcribe_cli.transcribe", return_value=result) as run, contextlib.redirect_stdout(io.StringIO()):
-                cmd_transcribe([str(media), "--offline", "--word-srt", "--client-txt", "-o", str(root / "new" / "output.json")])
+                cmd_transcribe([str(media), "--offline", "--txt", "--word-srt", "--client-txt", "-o", str(root / "new" / "output.json")])
             self.assertTrue(resolve.call_args.kwargs["offline"])
             self.assertIsNone(run.call_args.kwargs["language"])
             self.assertEqual(json.loads((root / "new/output.json").read_text())["language"], "de-de")
-            self.assertTrue((root / "new/output.srt").is_file())
-            self.assertTrue((root / "new/output_client.txt").is_file())
+            self.assertEqual((root / "new/output.txt").read_text(), "Hallo Welt.\n\nWeiter.\n")
+            standard, _ = parse_timestamped_text((root / "new/output.srt").read_text())
+            word_level, _ = parse_timestamped_text((root / "new/output_words.srt").read_text())
+            self.assertEqual([cue.text for cue in standard], ["Hallo Welt.", "Weiter."])
+            self.assertEqual([cue.text for cue in word_level], ["Hallo", "Welt.", "Weiter."])
+            self.assertEqual((root / "new/output_client.txt").read_text(), (root / "new/output.srt").read_text())
+
+    def test_output_directory_uses_input_basename(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "video.mp4"
+            media.write_bytes(b"fixture")
+            result = Transcription([TimedWord("Hi.", 0, 1)], "en")
+            with patch("transcribe_cli.validate_media"), patch("transcribe_cli.macwhisper_models", return_value=[]), patch("transcribe_cli.resolve_model"), patch("transcribe_cli.transcribe", return_value=result), contextlib.redirect_stdout(io.StringIO()):
+                cmd_transcribe([str(media), "--txt", "-o", str(root / "exports")])
+            self.assertEqual({path.name for path in (root / "exports").iterdir()}, {"video.json", "video.srt", "video.txt"})
+
+    def test_all_requested_outputs_are_checked_before_model_load(self):
+        for suffix, flags in ((".srt", []), (".txt", ["--txt"]), ("_words.srt", ["--word-srt"]),
+                              ("_client.txt", ["--client-txt"])):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as directory:
+                media = Path(directory) / "video.mp4"
+                media.write_bytes(b"fixture")
+                existing = media.with_name(media.stem + suffix)
+                existing.write_text("keep this")
+                with patch("transcribe_cli.resolve_model") as resolve, patch("transcribe_cli.transcribe") as run, contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                    cmd_transcribe([str(media)] + flags)
+                self.assertEqual(error.exception.code, 2)
+                resolve.assert_not_called()
+                run.assert_not_called()
+                self.assertFalse(media.with_suffix(".json").exists())
+                self.assertEqual(existing.read_text(), "keep this")
+
+    def test_overwrite_replaces_requested_exports(self):
+        with tempfile.TemporaryDirectory() as directory:
+            media = Path(directory) / "video.mp4"
+            media.write_bytes(b"fixture")
+            for suffix in (".json", ".srt", ".txt"):
+                media.with_suffix(suffix).write_text("old")
+            result = Transcription([TimedWord("Updated.", 0, 1)], "en")
+            with patch("transcribe_cli.validate_media"), patch("transcribe_cli.macwhisper_models", return_value=[]), patch("transcribe_cli.resolve_model"), patch("transcribe_cli.transcribe", return_value=result), contextlib.redirect_stdout(io.StringIO()):
+                cmd_transcribe([str(media), "--txt", "--overwrite"])
+            self.assertEqual(media.with_suffix(".txt").read_text(), "Updated.\n")
+            self.assertIn("Updated.", media.with_suffix(".srt").read_text())
+            self.assertEqual(json.loads(media.with_suffix(".json").read_text())["language"], "en-us")
 
     def test_existing_output_is_checked_before_model_load(self):
         with tempfile.TemporaryDirectory() as directory:

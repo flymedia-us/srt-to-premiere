@@ -107,6 +107,35 @@ def render_srt(data: dict, word_level: bool = True) -> str:
     return "\n\n".join(blocks) + "\n"
 
 
+def render_txt(data: dict) -> str:
+    """Plain text, grouped at pauses, speaker changes, and sentence boundaries.
+
+    Premiere's short segments are joined into readable paragraphs. After 80
+    words, the next sentence ending starts a new paragraph; 120 words is the
+    fallback limit for speech without sentence punctuation.
+    """
+    paragraphs = []
+    paragraph = []
+    previous = None
+    previous_speaker = None
+    for segment in data["segments"]:
+        speaker = segment.get("speaker")
+        for word in segment["words"]:
+            if previous is not None and paragraph:
+                pause = word["start"] - (previous["start"] + previous["duration"])
+                sentence_end = previous.get("eos", False) or bool(re.search(r'[.!?。！？][\"\'”’»)]*$', previous["text"]))
+                if (speaker != previous_speaker or pause >= 2.0 or len(paragraph) >= 120
+                        or (len(paragraph) >= 80 and sentence_end)):
+                    paragraphs.append(" ".join(paragraph))
+                    paragraph = []
+            paragraph.append(word["text"])
+            previous = word
+            previous_speaker = speaker
+    if paragraph:
+        paragraphs.append(" ".join(paragraph))
+    return "\n\n".join(paragraphs) + ("\n" if paragraphs else "")
+
+
 def _gpu_error(error: RuntimeError) -> bool:
     return any(marker in str(error).lower() for marker in ("cuda", "cudnn", "cublas", "out of memory", "driver", "library not found"))
 
