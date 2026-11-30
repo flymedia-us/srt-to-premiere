@@ -34,7 +34,7 @@ TIMESTAMP_LINE_RE = re.compile(
 )
 SPEAKER_LINE_RE = re.compile(r"^\s*(?:speaker|spk)\s*[:#-]?\s*(.+?)\s*$", re.IGNORECASE)
 MARKUP_RE = re.compile(r"</?(?:i|b|u|font)(?:\s[^>]*)?>", re.IGNORECASE)
-CUE_NUMBER_RE = re.compile(r"(?:^|\n)[ \t]*\d+[ \t]*\r?\n\Z")
+CUE_NUMBER_RE = re.compile(r"(?:^|\n)[ \t]*(?P<num>\d+)[ \t]*(?:\r?\n[ \t]*)+\Z")
 
 
 @dataclass
@@ -123,6 +123,41 @@ def _clean_cue_text(raw_body: str) -> tuple[str, str | None]:
     return " ".join(text_lines).strip(), speaker
 
 
+def _iter_timestamped_blocks(content: str, matches: list[re.Match[str]]) -> list[tuple[re.Match[str], str, str | None]]:
+    """Slice timestamped cue bodies while stripping cue header numbers, never numeric speech.
+
+    Handles standard SRT, multi-blank-line exports (e.g. copy-pasted from Google Docs
+    or Word where blank lines appear between the cue number and timestamp), and files
+    where the very first cue number was accidentally deleted.
+    """
+    numbered_input = bool(CUE_NUMBER_RE.search(content[:matches[0].start()]))
+    if not numbered_input and len(matches) >= 2:
+        # Detect numbered SRTs even when cue 1's header number was deleted:
+        # check whether later cues have sequential header numbers before their timestamps.
+        sequential_hits = 0
+        for index in range(len(matches) - 1):
+            raw_body = content[matches[index].end():matches[index + 1].start()]
+            next_number = CUE_NUMBER_RE.search(raw_body)
+            if next_number and raw_body[:next_number.start()].endswith(("\n", "\r")):
+                if int(next_number.group("num")) == index + 2:
+                    sequential_hits += 1
+        numbered_input = sequential_hits >= 1
+
+    blocks: list[tuple[re.Match[str], str, str | None]] = []
+    for index, match in enumerate(matches):
+        body_end = matches[index + 1].start() if index + 1 < len(matches) else len(content)
+        if index + 1 < len(matches):
+            raw_body = content[match.end():body_end]
+            next_number = CUE_NUMBER_RE.search(raw_body)
+            preceding = raw_body[:next_number.start()] if next_number else ""
+            separated_header = bool(next_number and preceding.endswith(("\n", "\r")) and preceding.strip())
+            if next_number and (numbered_input or separated_header):
+                body_end = match.end() + next_number.start()
+        text, speaker = _clean_cue_text(content[match.end():body_end])
+        blocks.append((match, text, speaker))
+    return blocks
+
+
 def parse_timestamped_text(content: str, fps: float | None = None) -> tuple[list[Cue], ParseReport]:
     """Parse SRT/VTT or frame-based timeline text."""
     matches = list(TIMESTAMP_LINE_RE.finditer(content))
@@ -134,20 +169,8 @@ def parse_timestamped_text(content: str, fps: float | None = None) -> tuple[list
     frame_based = any(_timecode_has_frames(value) for value in timestamp_values)
     entries: list[Cue] = []
     dropped = 0
-    numbered_input = bool(CUE_NUMBER_RE.search(content[:matches[0].start()]))
 
-    for index, match in enumerate(matches):
-        body_end = matches[index + 1].start() if index + 1 < len(matches) else len(content)
-        if index + 1 < len(matches):
-            # Remove only the next cue's header number, never numeric speech.
-            # Numbered SRT can omit blank separators; unnumbered timeline/VTT
-            # text may itself end in a number immediately before a timestamp.
-            raw_body = content[match.end():body_end]
-            next_number = CUE_NUMBER_RE.search(raw_body)
-            separated_header = next_number is not None and raw_body[:next_number.start()].endswith(("\n", "\r"))
-            if next_number and (numbered_input or separated_header):
-                body_end = match.end() + next_number.start()
-        text, speaker = _clean_cue_text(content[match.end() : body_end])
+    for index, (match, text, speaker) in enumerate(_iter_timestamped_blocks(content, matches)):
         if not text:
             dropped += 1
             continue
@@ -450,17 +473,8 @@ def extract_edited_words(content: str) -> tuple[list[str], str]:
             for match in matches
             for value in match.group("start", "end")
         )
-        numbered_input = bool(CUE_NUMBER_RE.search(content[:matches[0].start()]))
         words: list[str] = []
-        for index, match in enumerate(matches):
-            body_end = matches[index + 1].start() if index + 1 < len(matches) else len(content)
-            if index + 1 < len(matches):
-                raw_body = content[match.end():body_end]
-                next_number = CUE_NUMBER_RE.search(raw_body)
-                separated_header = next_number is not None and raw_body[:next_number.start()].endswith(("\n", "\r"))
-                if next_number and (numbered_input or separated_header):
-                    body_end = match.end() + next_number.start()
-            text, _speaker = _clean_cue_text(content[match.end():body_end])
+        for _match, text, _speaker in _iter_timestamped_blocks(content, matches):
             if text:
                 words.extend(text.split())
         return words, ("timeline" if frame_based else "srt/vtt")
@@ -474,31 +488,36 @@ def extract_edited_words(content: str) -> tuple[list[str], str]:
     return words, "plain-text"
 
 
-def apply_edits(original_data: dict[str, Any], edited_content: str,
-                language: str | None = None) -> tuple[dict[str, Any], EditReport]:
-    """Merge corrected text (SRT/VTT/timeline/plain text) into original Premiere JSON word timings."""
-    if not isinstance(original_data, dict) or "segments" not in original_data:
-        raise ValueError("Original file is not a valid Premiere transcript JSON (missing 'segments')")
+def _parse_edited_cues(content: str) -> tuple[list[Cue], str] | None:
+    """Parse all timestamped cues (including emptied ones) for cue-anchored edit alignment."""
+    matches = list(TIMESTAMP_LINE_RE.finditer(content))
+    if not matches:
+        return None
 
-    speakers = original_data.get("speakers") or [{"id": str(uuid.uuid4()), "name": "Speaker 1"}]
-    default_speaker = speakers[0]["id"]
-    premiere_language = language or original_data.get("language", DEFAULT_LANGUAGE)
+    timestamp_values = [value for match in matches for value in match.group("start", "end")]
+    frame_based = any(_timecode_has_frames(value) for value in timestamp_values)
+    effective_fps = detect_frame_rate(timestamp_values)
+    cues: list[Cue] = []
+    for index, (match, text, speaker) in enumerate(_iter_timestamped_blocks(content, matches)):
+        try:
+            start = parse_timecode(match.group("start"), effective_fps)
+            end = parse_timecode(match.group("end"), effective_fps)
+        except ValueError:
+            return None
+        if end < start:
+            end = start
+        cues.append(Cue(start, end, text, speaker=speaker, source_index=index))
+    return cues, ("timeline" if frame_based else "srt/vtt")
 
-    orig_words: list[dict[str, Any]] = []
-    for segment in original_data.get("segments", []):
-        speaker = segment.get("speaker") or default_speaker
-        for word in segment.get("words", []):
-            copy = dict(word)
-            copy["_speaker"] = speaker
-            orig_words.append(copy)
 
-    if not orig_words:
-        raise ValueError("Original Premiere JSON contains no timed words")
-
-    new_words_raw, format_name = extract_edited_words(edited_content)
-    if not new_words_raw:
-        raise ValueError("Edited transcript contains no words")
-
+def _align_word_sequence(
+    orig_words: list[dict[str, Any]],
+    new_words_raw: list[str],
+    default_speaker: str,
+    window_start: float | None = None,
+    window_end: float | None = None,
+) -> tuple[list[dict[str, Any]], int, int, int, int]:
+    """Fuzzy-align one original word sequence against one edited word sequence."""
     orig_keys = [_normalize_word(word["text"]) for word in orig_words]
     new_keys = [_normalize_word(word) for word in new_words_raw]
 
@@ -521,6 +540,8 @@ def apply_edits(original_data: dict[str, Any], edited_content: str,
         elif tag == "replace":
             total_start = orig_block[0]["start"]
             total_end = max(word["start"] + word["duration"] for word in orig_block)
+            if total_end <= total_start and window_start is not None and window_end is not None and len(orig_block) == len(orig_words):
+                total_start, total_end = window_start, window_end
             word_dur = max(total_end - total_start, 0.0) / len(new_block)
             speaker = orig_block[0].get("_speaker", default_speaker)
             for k, new_text in enumerate(new_block):
@@ -539,12 +560,16 @@ def apply_edits(original_data: dict[str, Any], edited_content: str,
 
         elif tag == "insert":
             prev_end = (result_words[-1]["start"] + result_words[-1]["duration"]
-                        if result_words else 0.0)
+                        if result_words else (window_start if window_start is not None else 0.0))
             if i2 < len(orig_words):
                 next_start = orig_words[i2]["start"]
                 gap = max(next_start - prev_end, 0.0)
                 word_dur = min(gap / len(new_block), 0.3) if gap > 0 else 0.0
-                start_at = max(0.0, next_start - (word_dur * len(new_block))) if not result_words else prev_end
+                start_at = max(prev_end, next_start - (word_dur * len(new_block))) if not result_words else prev_end
+            elif window_end is not None:
+                gap = max(window_end - prev_end, 0.0)
+                word_dur = min(gap / len(new_block), 0.3) if gap > 0 else 0.0
+                start_at = prev_end
             else:
                 word_dur = 0.2
                 start_at = prev_end
@@ -561,6 +586,116 @@ def apply_edits(original_data: dict[str, Any], edited_content: str,
                 word["_speaker"] = speaker
                 result_words.append(word)
             inserted += len(new_block)
+
+    return result_words, unchanged, replaced, inserted, deleted
+
+
+def _assign_words_to_cues(orig_words: list[dict[str, Any]], cues: list[Cue], tolerance: float = 0.05) -> tuple[list[list[dict[str, Any]]], int]:
+    """Assign each original word to the edited cue whose time window contains it best."""
+    buckets: list[list[dict[str, Any]]] = [[] for _ in cues]
+    unassigned = 0
+    for word in orig_words:
+        w_start = word["start"]
+        w_end = w_start + word["duration"]
+        mid = (w_start + w_end) / 2.0
+        best_index: int | None = None
+        best_score: tuple[float, float] | None = None
+        for idx, cue in enumerate(cues):
+            if cue.start - tolerance <= mid <= cue.end + tolerance:
+                overlap = max(0.0, min(w_end, cue.end) - max(w_start, cue.start))
+                cue_mid = (cue.start + cue.end) / 2.0
+                # Prefer larger overlap, then proximity to cue bounds/center.
+                dist = abs(mid - cue_mid)
+                score = (overlap, -dist)
+                if best_score is None or score > best_score:
+                    best_score = score
+                    best_index = idx
+        if best_index is not None:
+            buckets[best_index].append(word)
+        else:
+            unassigned += 1
+    return buckets, unassigned
+
+
+def apply_edits(original_data: dict[str, Any], edited_content: str,
+                language: str | None = None) -> tuple[dict[str, Any], EditReport]:
+    """Merge corrected text (SRT/VTT/timeline/plain text) into original Premiere JSON word timings.
+
+    When the edited file contains timestamps (SRT/VTT/timeline) overlapping the original
+    transcript's timeline, alignment is anchored per cue so heavy rewrites never bleed
+    across silence gaps into neighboring cues, while unchanged words inside each cue keep
+    their exact original word-level timestamps.
+    """
+    if not isinstance(original_data, dict) or "segments" not in original_data:
+        raise ValueError("Original file is not a valid Premiere transcript JSON (missing 'segments')")
+
+    speakers = original_data.get("speakers") or [{"id": str(uuid.uuid4()), "name": "Speaker 1"}]
+    default_speaker = speakers[0]["id"]
+    premiere_language = language or original_data.get("language", DEFAULT_LANGUAGE)
+
+    orig_words: list[dict[str, Any]] = []
+    for segment in original_data.get("segments", []):
+        speaker = segment.get("speaker") or default_speaker
+        for word in segment.get("words", []):
+            copy = dict(word)
+            copy["_speaker"] = speaker
+            orig_words.append(copy)
+
+    if not orig_words:
+        raise ValueError("Original Premiere JSON contains no timed words")
+
+    parsed_cues = _parse_edited_cues(edited_content)
+    result_words: list[dict[str, Any]] = []
+    unchanged = replaced = inserted = deleted = 0
+
+    if parsed_cues is not None:
+        cues, format_name = parsed_cues
+        if not any(cue.text.strip() for cue in cues):
+            raise ValueError("Edited transcript contains no words")
+        buckets, unassigned = _assign_words_to_cues(orig_words, cues)
+        matched_words = len(orig_words) - unassigned
+        if matched_words > 0:
+            deleted += unassigned
+            last_speaker = default_speaker
+            for cue, cue_orig in zip(cues, buckets):
+                cue_new = cue.text.split()
+                if not cue_new:
+                    deleted += len(cue_orig)
+                    continue
+                if not cue_orig:
+                    dur = max(cue.end - cue.start, 0.0) / len(cue_new)
+                    for k, text in enumerate(cue_new):
+                        word = make_word_obj(text, cue.start + (k * dur), dur, minimum_duration=0.0)
+                        word["_speaker"] = last_speaker
+                        result_words.append(word)
+                    inserted += len(cue_new)
+                    continue
+                cue_words, u, r, i, d = _align_word_sequence(
+                    cue_orig,
+                    cue_new,
+                    last_speaker,
+                    window_start=cue.start,
+                    window_end=cue.end,
+                )
+                result_words.extend(cue_words)
+                if cue_words:
+                    last_speaker = cue_words[-1].get("_speaker", last_speaker)
+                unchanged += u
+                replaced += r
+                inserted += i
+                deleted += d
+        else:
+            new_words_raw = [word for cue in cues for word in cue.text.split()]
+            result_words, unchanged, replaced, inserted, deleted = _align_word_sequence(
+                orig_words, new_words_raw, default_speaker
+            )
+    else:
+        new_words_raw, format_name = extract_edited_words(edited_content)
+        if not new_words_raw:
+            raise ValueError("Edited transcript contains no words")
+        result_words, unchanged, replaced, inserted, deleted = _align_word_sequence(
+            orig_words, new_words_raw, default_speaker
+        )
 
     segments = words_to_segments(result_words, premiere_language)
     updated_data = {

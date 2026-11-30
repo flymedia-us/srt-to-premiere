@@ -301,6 +301,7 @@ python3 captions.py apply-edits interview.json interview_edited.txt
 
 How timings are merged:
 
+- **Cue-anchored alignment (for timestamped `.srt`/`.vtt`/timeline edits):** each edited cue is aligned against the original words inside its time window, so even heavy rewrites (such as Swiss German → High German) never bleed across silence gaps into neighboring cues. Emptied cues cleanly delete their original words, and extra blank lines from Google Docs/Word copy-pastes (even if cue number `1` was deleted) are handled automatically.
 - **Unchanged words** keep their exact original start/duration timestamps while adopting the client's updated capitalization and punctuation (including updated sentence boundaries).
 - **Replaced words** evenly share the exact time span of the original words they replaced.
 - **Deleted words** are removed.

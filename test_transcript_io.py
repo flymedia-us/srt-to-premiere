@@ -327,6 +327,75 @@ class ApplyEditsTests(unittest.TestCase):
             self.assertEqual([w["text"] for w in self.words(data)], ["Ich", "habe", "die", "5", "Becher", "mitgebracht."])
             self.assertIn("input=srt/vtt", buf.getvalue())
 
+    def test_google_docs_style_srt_with_blank_lines_and_missing_first_cue_number(self):
+        # Mirrors real-world client edits copied out of Google Docs/Word:
+        # missing cue number 1, emptied cue 1, multiple blank lines between cue
+        # numbers and timestamps, and numeric speech ("100") inside cue text.
+        content = (
+            "00:00:00,000 --> 00:00:00,160\n\n\n\n\n\n"
+            "2\n\n\n\n"
+            "00:00:06,400 --> 00:00:07,180\n\n\n\n"
+            "Ciao zusammen.\n\n\n\n\n\n"
+            "3\n\n\n\n"
+            "00:00:07,500 --> 00:00:09,740\n\n\n\n"
+            "100 Prozent.\n"
+        )
+        cues, report = parse_timestamped_text(content)
+        self.assertEqual([(c.text, c.start, c.end) for c in cues], [
+            ("Ciao zusammen.", 6.4, 7.18),
+            ("100 Prozent.", 7.5, 9.74),
+        ])
+        self.assertEqual(report.entries_dropped, 1)
+
+        words, fmt = extract_edited_words(content)
+        self.assertEqual(fmt, "srt/vtt")
+        self.assertEqual(words, ["Ciao", "zusammen.", "100", "Prozent."])
+
+    def test_cue_anchored_alignment_does_not_bleed_rewrites_across_silence(self):
+        original = {
+            "language": "de-de",
+            "speakers": [{"id": "s1", "name": "Speaker 1"}],
+            "segments": [
+                {
+                    "start": 16.54, "duration": 0.44, "language": "de-de", "speaker": "s1",
+                    "words": [{"confidence": 0.5, "duration": 0.44, "eos": True, "start": 16.54, "tags": [], "text": "Kleiner,", "type": "word"}],
+                },
+                {
+                    "start": 17.06, "duration": 0.40, "language": "de-de", "speaker": "s1",
+                    "words": [
+                        {"confidence": 0.5, "duration": 0.14, "eos": False, "start": 17.06, "tags": [], "text": "aber", "type": "word"},
+                        {"confidence": 0.5, "duration": 0.12, "eos": False, "start": 17.20, "tags": [], "text": "nicht", "type": "word"},
+                        {"confidence": 0.5, "duration": 0.14, "eos": True, "start": 17.32, "tags": [], "text": "schnell.", "type": "word"},
+                    ],
+                },
+                {
+                    "start": 30.14, "duration": 0.64, "language": "de-de", "speaker": "s1",
+                    "words": [
+                        {"confidence": 0.8, "duration": 0.24, "eos": False, "start": 30.14, "tags": [], "text": "Schau", "type": "word"},
+                        {"confidence": 0.8, "duration": 0.24, "eos": False, "start": 30.38, "tags": [], "text": "dir", "type": "word"},
+                        {"confidence": 0.9, "duration": 0.16, "eos": True, "start": 30.62, "tags": [], "text": "mal,", "type": "word"},
+                    ],
+                },
+            ],
+        }
+        edited_srt = (
+            "1\n\n\n00:00:16,540 --> 00:00:16,980\n\n\nIch brauche\n\n\n"
+            "2\n\n\n00:00:17,060 --> 00:00:17,460\n\n\nnur einen kurzen Moment.\n\n\n"
+            "3\n\n\n00:00:30,140 --> 00:00:30,780\n\n\nSchauen wir mal,\n"
+        )
+        updated, _ = apply_edits(original, edited_srt)
+        words = self.words(updated)
+        by_text = {w["text"]: (w["start"], round(w["start"] + w["duration"], 3)) for w in words}
+        # Heavy rewrites in cues 1 & 2 stay strictly inside 16.54..17.46 (never bleeding into the 17.46..30.14 silence).
+        self.assertEqual(by_text["Ich"], (16.54, 16.76))
+        self.assertEqual(by_text["brauche"], (16.76, 16.98))
+        self.assertEqual(by_text["nur"], (17.06, 17.16))
+        self.assertEqual(by_text["Moment."], (17.36, 17.46))
+        # Cue 3 stays at 30.14..30.78 and unchanged "mal," keeps exact original timing.
+        self.assertEqual(by_text["Schauen"], (30.14, 30.38))
+        self.assertEqual(by_text["wir"], (30.38, 30.62))
+        self.assertEqual(by_text["mal,"], (30.62, 30.78))
+
 
 if __name__ == "__main__":
     unittest.main()
