@@ -1,9 +1,13 @@
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
-from transcript_io import Cue, convert_cues, convert_file, parse_timestamped_text, resolve_cue_overlaps
+import captions
+from transcript_io import (Cue, apply_edits, convert_cues, convert_file,
+                           extract_edited_words, parse_timestamped_text, resolve_cue_overlaps)
 
 
 class TranscriptIOTests(unittest.TestCase):
@@ -200,6 +204,128 @@ Das ist ein Test.
         self.assertEqual(converted["speakers"], data["speakers"])
         self.assertEqual(converted["segments"][0]["words"][0]["text"], "Hallo.")
         self.assertFalse(any(key.startswith("_") for segment in converted["segments"] for word in segment["words"] for key in word))
+
+
+class ApplyEditsTests(unittest.TestCase):
+    @staticmethod
+    def sample_premiere_json():
+        return {
+            "language": "en-us",
+            "speakers": [{"id": "spk-1", "name": "Interviewee"}],
+            "segments": [{
+                "start": 1.0,
+                "duration": 4.0,
+                "language": "en-us",
+                "speaker": "spk-1",
+                "words": [
+                    {"confidence": 0.9, "duration": 0.4, "eos": False, "start": 1.0, "tags": [], "text": "Ich", "type": "word"},
+                    {"confidence": 0.9, "duration": 0.5, "eos": False, "start": 1.5, "tags": [], "text": "habe", "type": "word"},
+                    {"confidence": 0.7, "duration": 0.6, "eos": False, "start": 2.0, "tags": [], "text": "den", "type": "word"},
+                    {"confidence": 0.6, "duration": 0.4, "eos": False, "start": 2.6, "tags": [], "text": "5", "type": "word"},
+                    {"confidence": 0.5, "duration": 0.8, "eos": False, "start": 3.0, "tags": [], "text": "Becherin", "type": "word"},
+                    {"confidence": 0.9, "duration": 0.8, "eos": True, "start": 4.2, "tags": [], "text": "mitgebracht.", "type": "word"},
+                ],
+            }],
+        }
+
+    @staticmethod
+    def words(data):
+        return [word for segment in data["segments"] for word in segment["words"]]
+
+    def test_apply_edits_from_corrected_srt_preserves_word_timings_and_numbers(self):
+        edited_srt = (
+            "1\n"
+            "00:00:01,000 --> 00:00:03,800\n"
+            "Ich gestern habe die 5 Becher\n\n"
+            "2\n"
+            "00:00:04,200 --> 00:00:05,000\n"
+            "<i>mitgebracht!</i>\n"
+        )
+        updated, report = apply_edits(self.sample_premiere_json(), edited_srt, language="de-de")
+        words = self.words(updated)
+
+        self.assertEqual(report.format_name, "srt/vtt")
+        self.assertEqual(updated["language"], "de-de")
+        self.assertEqual(updated["speakers"], [{"id": "spk-1", "name": "Interviewee"}])
+        self.assertEqual([w["text"] for w in words], ["Ich", "gestern", "habe", "die", "5", "Becher", "mitgebracht!"])
+        self.assertEqual((report.words_unchanged, report.words_replaced, report.words_inserted, report.words_deleted), (4, 2, 1, 0))
+
+        # Unchanged words keep exact original timestamps.
+        self.assertEqual((words[0]["start"], words[0]["duration"]), (1.0, 0.4))
+        self.assertEqual((words[2]["start"], words[2]["duration"]), (1.5, 0.5))
+        self.assertEqual((words[4]["start"], words[4]["duration"]), (2.6, 0.4))
+        self.assertEqual((words[6]["start"], words[6]["duration"]), (4.2, 0.8))
+        # Pure inserted word fits cleanly into the 1.4..1.5 gap without overlapping.
+        self.assertEqual((words[1]["start"], words[1]["duration"]), (1.4, 0.1))
+        # Replaced words inherit exact span of replaced originals.
+        self.assertEqual((words[3]["start"], words[3]["duration"]), (2.0, 0.6))
+        self.assertEqual((words[5]["start"], words[5]["duration"]), (3.0, 0.8))
+        self.assertFalse(any(key.startswith("_") for w in words for key in w))
+
+    def test_apply_edits_from_plain_text_and_legacy_bracket_timestamps(self):
+        edited_txt = "[0:00:01]\nIch habe 5 Becher mitgebracht.\n"
+        updated, report = apply_edits(self.sample_premiere_json(), edited_txt)
+        words = self.words(updated)
+        self.assertEqual(report.format_name, "plain-text")
+        self.assertEqual([w["text"] for w in words], ["Ich", "habe", "5", "Becher", "mitgebracht."])
+        self.assertEqual(report.words_deleted, 1)
+
+    def test_apply_edits_updates_eos_and_avoids_overlap_on_short_replacement(self):
+        original = {
+            "language": "de-de",
+            "speakers": [{"id": "s1", "name": "Speaker 1"}],
+            "segments": [{
+                "start": 0.0,
+                "duration": 1.0,
+                "language": "de-de",
+                "speaker": "s1",
+                "words": [
+                    {"confidence": 1.0, "duration": 0.06, "eos": True, "start": 0.0, "tags": [], "text": "Hallo.", "type": "word"},
+                    {"confidence": 1.0, "duration": 0.5, "eos": False, "start": 0.06, "tags": [], "text": "Welt", "type": "word"},
+                ],
+            }],
+        }
+        updated, _ = apply_edits(original, "Grüezi mitenand Welt.")
+        words = self.words(updated)
+        self.assertEqual([w["text"] for w in words], ["Grüezi", "mitenand", "Welt."])
+        self.assertAlmostEqual(words[0]["duration"], 0.03)
+        self.assertAlmostEqual(words[1]["start"], 0.03)
+        self.assertAlmostEqual(words[1]["start"] + words[1]["duration"], 0.06)
+        self.assertTrue(words[2]["eos"])
+
+    def test_extract_edited_words_handles_timeline_and_speaker_lines(self):
+        timeline = "00:00:00:00 - 00:00:01:15\nSpeaker 1\nGuten Tag\n\n00:00:01:15 - 00:00:02:00\n2026\n"
+        words, fmt = extract_edited_words(timeline)
+        self.assertEqual(fmt, "timeline")
+        self.assertEqual(words, ["Guten", "Tag", "2026"])
+
+    def test_cli_apply_edits_supports_srt_output_override_and_srt_export(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            orig_json = root / "interview.json"
+            edited_srt = root / "interview_client.srt"
+            out_json = root / "exports" / "final.json"
+            orig_json.write_text(json.dumps(self.sample_premiere_json()), encoding="utf-8")
+            edited_srt.write_bytes(
+                ("\ufeff1\r\n00:00:01,000 --> 00:00:05,000\r\nIch habe die 5 Becher mitgebracht.\r\n").encode("utf-8")
+            )
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                captions.cmd_apply_edits([
+                    str(orig_json),
+                    str(edited_srt),
+                    "-o", str(out_json),
+                    "--premiere-language", "de-de",
+                    "--srt",
+                ])
+
+            self.assertTrue(out_json.is_file())
+            self.assertTrue(out_json.with_suffix(".srt").is_file())
+            data = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(data["language"], "de-de")
+            self.assertEqual([w["text"] for w in self.words(data)], ["Ich", "habe", "die", "5", "Becher", "mitgebracht."])
+            self.assertIn("input=srt/vtt", buf.getvalue())
 
 
 if __name__ == "__main__":

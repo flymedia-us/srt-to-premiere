@@ -15,6 +15,7 @@ approximation; true word timing can only come from a word-timed source.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import difflib
 import json
 import re
 import uuid
@@ -416,3 +417,163 @@ def convert_file(input_path: str | Path, language: str | None = None, fps: float
     conversion_report.entries_dropped += report.entries_dropped
     conversion_report.fps = report.fps
     return data, conversion_report
+
+
+# ---------------------------------------------------------------------------
+# Fuzzy-align client edits (SRT, VTT, timeline TXT, or plain TXT) onto JSON
+# ---------------------------------------------------------------------------
+
+LEGACY_BRACKET_TIMESTAMP_RE = re.compile(r"^\[\d+:\d{2}:\d{2}\]$")
+
+
+@dataclass
+class EditReport:
+    format_name: str
+    words_total: int
+    words_unchanged: int = 0
+    words_replaced: int = 0
+    words_inserted: int = 0
+    words_deleted: int = 0
+
+
+def _normalize_word(word: str) -> str:
+    """Strip punctuation and lowercase for fuzzy alignment."""
+    return re.sub(r"[^\w]", "", word.lower())
+
+
+def extract_edited_words(content: str) -> tuple[list[str], str]:
+    """Extract spoken words from SRT/VTT/timeline exports or plain text."""
+    matches = list(TIMESTAMP_LINE_RE.finditer(content))
+    if matches:
+        frame_based = any(
+            _timecode_has_frames(value)
+            for match in matches
+            for value in match.group("start", "end")
+        )
+        numbered_input = bool(CUE_NUMBER_RE.search(content[:matches[0].start()]))
+        words: list[str] = []
+        for index, match in enumerate(matches):
+            body_end = matches[index + 1].start() if index + 1 < len(matches) else len(content)
+            if index + 1 < len(matches):
+                raw_body = content[match.end():body_end]
+                next_number = CUE_NUMBER_RE.search(raw_body)
+                separated_header = next_number is not None and raw_body[:next_number.start()].endswith(("\n", "\r"))
+                if next_number and (numbered_input or separated_header):
+                    body_end = match.end() + next_number.start()
+            text, _speaker = _clean_cue_text(content[match.end():body_end])
+            if text:
+                words.extend(text.split())
+        return words, ("timeline" if frame_based else "srt/vtt")
+
+    words = []
+    for raw_line in content.splitlines():
+        line = raw_line.strip()
+        if not line or LEGACY_BRACKET_TIMESTAMP_RE.match(line):
+            continue
+        words.extend(line.split())
+    return words, "plain-text"
+
+
+def apply_edits(original_data: dict[str, Any], edited_content: str,
+                language: str | None = None) -> tuple[dict[str, Any], EditReport]:
+    """Merge corrected text (SRT/VTT/timeline/plain text) into original Premiere JSON word timings."""
+    if not isinstance(original_data, dict) or "segments" not in original_data:
+        raise ValueError("Original file is not a valid Premiere transcript JSON (missing 'segments')")
+
+    speakers = original_data.get("speakers") or [{"id": str(uuid.uuid4()), "name": "Speaker 1"}]
+    default_speaker = speakers[0]["id"]
+    premiere_language = language or original_data.get("language", DEFAULT_LANGUAGE)
+
+    orig_words: list[dict[str, Any]] = []
+    for segment in original_data.get("segments", []):
+        speaker = segment.get("speaker") or default_speaker
+        for word in segment.get("words", []):
+            copy = dict(word)
+            copy["_speaker"] = speaker
+            orig_words.append(copy)
+
+    if not orig_words:
+        raise ValueError("Original Premiere JSON contains no timed words")
+
+    new_words_raw, format_name = extract_edited_words(edited_content)
+    if not new_words_raw:
+        raise ValueError("Edited transcript contains no words")
+
+    orig_keys = [_normalize_word(word["text"]) for word in orig_words]
+    new_keys = [_normalize_word(word) for word in new_words_raw]
+
+    matcher = difflib.SequenceMatcher(None, orig_keys, new_keys, autojunk=False)
+    result_words: list[dict[str, Any]] = []
+    unchanged = replaced = inserted = deleted = 0
+
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        orig_block = orig_words[i1:i2]
+        new_block = new_words_raw[j1:j2]
+
+        if tag == "equal":
+            for orig, new_text in zip(orig_block, new_block):
+                updated = dict(orig)
+                updated["text"] = new_text
+                updated["eos"] = new_text.rstrip().endswith((".", "?", "!", ","))
+                result_words.append(updated)
+            unchanged += len(new_block)
+
+        elif tag == "replace":
+            total_start = orig_block[0]["start"]
+            total_end = max(word["start"] + word["duration"] for word in orig_block)
+            word_dur = max(total_end - total_start, 0.0) / len(new_block)
+            speaker = orig_block[0].get("_speaker", default_speaker)
+            for k, new_text in enumerate(new_block):
+                word = make_word_obj(
+                    new_text,
+                    total_start + (k * word_dur),
+                    word_dur,
+                    minimum_duration=0.0,
+                )
+                word["_speaker"] = speaker
+                result_words.append(word)
+            replaced += len(new_block)
+
+        elif tag == "delete":
+            deleted += len(orig_block)
+
+        elif tag == "insert":
+            prev_end = (result_words[-1]["start"] + result_words[-1]["duration"]
+                        if result_words else 0.0)
+            if i2 < len(orig_words):
+                next_start = orig_words[i2]["start"]
+                gap = max(next_start - prev_end, 0.0)
+                word_dur = min(gap / len(new_block), 0.3) if gap > 0 else 0.0
+                start_at = max(0.0, next_start - (word_dur * len(new_block))) if not result_words else prev_end
+            else:
+                word_dur = 0.2
+                start_at = prev_end
+            speaker = (result_words[-1].get("_speaker") if result_words
+                       else orig_words[i2].get("_speaker", default_speaker) if i2 < len(orig_words)
+                       else default_speaker)
+            for k, new_text in enumerate(new_block):
+                word = make_word_obj(
+                    new_text,
+                    start_at + (k * word_dur),
+                    word_dur,
+                    minimum_duration=0.0,
+                )
+                word["_speaker"] = speaker
+                result_words.append(word)
+            inserted += len(new_block)
+
+    segments = words_to_segments(result_words, premiere_language)
+    updated_data = {
+        "language": premiere_language,
+        "segments": segments,
+        "speakers": speakers,
+    }
+    report = EditReport(
+        format_name=format_name,
+        words_total=len(result_words),
+        words_unchanged=unchanged,
+        words_replaced=replaced,
+        words_inserted=inserted,
+        words_deleted=deleted,
+    )
+    return updated_data, report

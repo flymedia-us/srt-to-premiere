@@ -5,7 +5,7 @@ Commands:
   transcribe  <audio-or-video> [more-files ...] [--txt] [--model large-v3-turbo]
   models      [--model large-v3-turbo]
   to-premiere <transcript.srt|timeline.txt|transcript.json>
-  apply-edits <audio.json> <edited_plain.txt>
+  apply-edits <original.json> <edited.srt|edited.txt> [-o OUTPUT] [--premiere-language de-de]
 
 Run `captions.py <command> --help` for command-specific options.
 """
@@ -18,7 +18,7 @@ import sys
 import uuid
 from pathlib import Path
 
-from transcript_io import Cue, convert_cues, convert_file, parse_srt
+from transcript_io import Cue, apply_edits, convert_cues, convert_file, parse_srt
 
 # Dynamically locate and load CUDA/cuDNN DLLs on Windows (from nvidia-* pip packages)
 if os.name == "nt":
@@ -156,82 +156,68 @@ def normalize(word):
 
 def cmd_apply_edits(args):
     import argparse
-    parser = argparse.ArgumentParser(prog="captions.py apply-edits")
+
+    parser = argparse.ArgumentParser(
+        prog="captions.py apply-edits",
+        description="Merge client corrections from an edited SRT, VTT, timeline TXT, or plain TXT into an original Premiere JSON while keeping word-level timings.",
+    )
     parser.add_argument("json_file", help="Original Premiere JSON (with word timings)")
-    parser.add_argument("txt_file", help="Client-edited TXT file")
+    parser.add_argument("edited_file", help="Client-corrected SRT, VTT, timeline TXT, or plain TXT file")
+    parser.add_argument("-o", "--output", help="Output JSON path or directory (default: <original>_updated.json)")
+    parser.add_argument(
+        "--premiere-language",
+        default=None,
+        help="Override Premiere language metadata, e.g. de-de (default: keep original JSON's language)",
+    )
+    parser.add_argument(
+        "--srt",
+        action="store_true",
+        help="Also write a matching standard .srt file next to the updated JSON",
+    )
     opts = parser.parse_args(args)
 
-    json_path = fix_icloud_path(opts.json_file)
-    txt_path = fix_icloud_path(opts.txt_file)
+    json_path = Path(fix_icloud_path(opts.json_file))
+    edited_path = Path(fix_icloud_path(opts.edited_file))
 
-    base = os.path.splitext(json_path)[0]
-    out_path = (json_path if base.endswith("_updated")
-                else base + "_updated.json")
+    if opts.output:
+        requested_output = Path(fix_icloud_path(opts.output))
+        is_directory = requested_output.is_dir() or opts.output.endswith(os.sep)
+        default_name = json_path.name if json_path.stem.endswith("_updated") else f"{json_path.stem}_updated.json"
+        out_path = requested_output / default_name if is_directory else requested_output
+    else:
+        out_path = (json_path if json_path.stem.endswith("_updated")
+                    else json_path.with_name(f"{json_path.stem}_updated.json"))
 
-    # Load original words
-    with open(json_path, "r", encoding="utf-8") as f:
-        original_data = json.load(f)
+    try:
+        original_data = json.loads(json_path.read_text(encoding="utf-8-sig"))
+        edited_content = edited_path.read_text(encoding="utf-8-sig")
+        updated_data, report = apply_edits(original_data, edited_content, language=opts.premiere_language)
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        sys.exit(2)
 
-    speaker_id = original_data["speakers"][0]["id"]
-    premiere_language = original_data.get("language", "en-us")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    rendered_json = json.dumps(updated_data, ensure_ascii=False, indent=2) + "\n"
+    try:
+        out_path.write_text(rendered_json, encoding="utf-8")
+        final_path = out_path
+    except PermissionError:
+        final_path = Path(out_path.name)
+        print(f"Warning: Permission denied for {out_path}. Saving to current directory as {final_path}")
+        final_path.write_text(rendered_json, encoding="utf-8")
 
-    orig_words = [w for seg in original_data["segments"] for w in seg["words"]]
+    print(
+        f"Wrote {final_path} "
+        f"(input={report.format_name}, {report.words_total} words, {len(updated_data['segments'])} segments; "
+        f"{report.words_unchanged} unchanged, {report.words_replaced} replaced, "
+        f"{report.words_inserted} inserted, {report.words_deleted} deleted)"
+    )
 
-    # Parse TXT — strip [H:MM:SS] timestamp lines
-    timestamp_re = re.compile(r"^\[\d+:\d{2}:\d{2}\]$")
-    with open(txt_path, "r", encoding="utf-8") as f:
-        txt_content = f.read()
-
-    new_words_raw = []
-    for line in txt_content.splitlines():
-        line = line.strip()
-        if not line or timestamp_re.match(line):
-            continue
-        new_words_raw.extend(line.split())
-
-    # Sequence alignment on normalized keys
-    orig_keys = [normalize(w["text"]) for w in orig_words]
-    new_keys = [normalize(w) for w in new_words_raw]
-
-    sm = difflib.SequenceMatcher(None, orig_keys, new_keys, autojunk=False)
-    result_words = []
-
-    for tag, i1, i2, j1, j2 in sm.get_opcodes():
-        orig_block = orig_words[i1:i2]
-        new_block = new_words_raw[j1:j2]
-
-        if tag == "equal":
-            # Use new text (preserves client capitalization fixes)
-            for orig, new_text in zip(orig_block, new_block):
-                w = dict(orig)
-                w["text"] = new_text
-                result_words.append(w)
-
-        elif tag == "replace":
-            # Distribute the original time span evenly across new words
-            total_start = orig_block[0]["start"]
-            total_end = orig_block[-1]["start"] + orig_block[-1]["duration"]
-            word_dur = (total_end - total_start) / len(new_block)
-            for k, new_text in enumerate(new_block):
-                result_words.append(make_word_obj(new_text, total_start + k * word_dur, word_dur))
-
-        elif tag == "delete":
-            pass  # client removed these words
-
-        elif tag == "insert":
-            # Synthesize timing from the gap before the next original word
-            prev_end = (result_words[-1]["start"] + result_words[-1]["duration"]
-                        if result_words else 0.0)
-            next_start = (orig_words[i2]["start"]
-                          if i2 < len(orig_words) else prev_end + 0.1 * len(new_block))
-            gap = max(next_start - prev_end, 0.0)
-            word_dur = max(gap / len(new_block), 0.05) if new_block else 0.05
-            for k, new_text in enumerate(new_block):
-                result_words.append(make_word_obj(new_text, prev_end + k * word_dur, word_dur))
-
-    segments = words_to_segments(result_words, speaker_id, premiere_language)
-    write_premiere_json(segments, speaker_id, premiere_language, out_path)
-    print(f"Wrote {out_path}  ({len(result_words)} words, {len(segments)} segments)")
+    if opts.srt:
+        from transcription import render_srt
+        srt_path = final_path.with_suffix(".srt")
+        srt_path.write_text(render_srt(updated_data, word_level=False), encoding="utf-8")
+        print(f"Wrote {srt_path}")
 
 
 # ---------------------------------------------------------------------------

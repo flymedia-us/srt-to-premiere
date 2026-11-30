@@ -9,7 +9,7 @@ A local CLI (`captions.py`) for generating **Adobe Premiere Pro word-timed trans
 | `transcribe` | Transcribe one or more audio/video files locally into `.srt` + Premiere `.json` (and optionally `.txt`) | `uv sync` (or `pip install -r requirements.txt`) |
 | `models` | Inspect locally cached Whisper models (Buzz, MacWhisper, Hugging Face, Whisper, project cache) and show the default engine/device | `uv sync` (optional; runs with `python3` too, though MLX detection needs the venv) |
 | `to-premiere` | Convert an existing `.srt`, `.vtt`, frame-based timeline `.txt`, or `.json` file into Premiere transcript JSON (`from-srt` is a legacy alias) | Python 3 standard library only |
-| `apply-edits` | Fuzzy-align an edited plain-text transcript back onto an original Premiere `.json` to keep word-level timings | Python 3 standard library only |
+| `apply-edits` | Merge client corrections from an edited `.srt`, `.vtt`, timeline `.txt`, or plain `.txt` back into an original Premiere `.json` while preserving exact word-level timings | Python 3 standard library only |
 
 Run `python3 captions.py <command> --help` (or `uv run captions.py <command> --help`) for any command's full flag list.
 
@@ -54,12 +54,37 @@ uv run captions.py transcribe "/path/to/00089.MTS" "/path/to/00088.MTS" "/path/t
 # 4. Write all outputs into a dedicated folder instead of next to the source media
 uv run captions.py transcribe "/path/to/clip1.mov" "/path/to/clip2.mov" --txt -o "/path/to/exports"
 
-# 5. Convert an existing SRT, VTT, timeline export, or JSON file → Premiere transcript JSON
+# 5. Merge client corrections from an edited SRT (or TXT) back into your word-timed JSON
+python3 captions.py apply-edits interview.json interview_client_corrected.srt --premiere-language de-de
+
+# 6. Convert a standalone SRT, VTT, timeline export, or JSON file → Premiere transcript JSON
 python3 captions.py to-premiere transcript.srt -o transcript.json
 
-# 6. Check which cached models and GPU/CPU backend will be used
+# 7. Check which cached models and GPU/CPU backend will be used
 uv run captions.py models
 ```
+
+---
+
+## Common end-to-end workflow: Transcribe → Client review → Premiere Pro
+
+This is the standard workflow when a client needs to proofread or fix spelling, names, or dialect-to-standard-language wording (for example, Swiss German → High German) before bringing captions/transcripts into Premiere:
+
+1. **Transcribe the source clip** (generates both `interview.json` with exact word timings and `interview.srt` for review; add `--txt` if the client prefers plain text without timecodes):
+   ```bash
+   uv run captions.py transcribe "/path/to/interview.mp4" --txt
+   ```
+   *(For Swiss German, see the Swiss German example under `transcribe` below.)*
+2. **Send `interview.srt` (or `interview.txt`) to the client** and keep `interview.json` safe as your timing master.
+3. **Merge the client's corrections back into `interview.json`'s word timings** using `apply-edits` (works with corrected `.srt`, `_client.txt`, `.vtt`, timeline `.txt`, or plain `.txt`—cue numbers and timestamps are stripped automatically):
+   ```bash
+   python3 captions.py apply-edits interview.json client_corrected.srt
+   ```
+   - This writes `interview_updated.json` next to `interview.json` (pass `-o final.json` to choose a custom path, `--premiere-language de-de` to set/fix the Premiere language tag, or `--srt` to also regenerate a clean `.srt`).
+   - **Don't have the original `interview.json`?** You have two options:
+     - **Quickest:** Convert the corrected `.srt` directly with `python3 captions.py to-premiere client_corrected.srt -o final.json --premiere-language de-de` (word timings are evenly estimated inside each cue).
+     - **Exact word timings:** Re-run `transcribe` on the original audio/video to recreate `interview.json`, then run `apply-edits interview.json client_corrected.srt`.
+4. **Import `interview_updated.json` into Premiere Pro** (see below).
 
 ---
 
@@ -244,24 +269,47 @@ python3 captions.py to-premiere existing-transcript.json -o normalized.json
 
 ---
 
-## Editing transcripts & `apply-edits`
+## Merging client corrections (`apply-edits`)
 
-If a client or editor corrects spelling, names, or punctuation in a plain-text transcript, `apply-edits` fuzzy-aligns the edited text back onto the original word-timed Premiere `.json` so unchanged words keep their exact timestamps:
+When a client or editor sends back a corrected transcript—whether as a **corrected `.srt`**, **legacy `_client.txt`**, **`.vtt`**, **frame-based timeline `.txt`**, or **plain `.txt`**—`apply-edits` strips any cue numbers, timecodes, speaker labels, and HTML tags, then fuzzy-aligns the corrected words onto your original Premiere `.json` so unchanged words keep their exact word-level timestamps.
 
 ```bash
-# 1. Transcribe with --txt to produce interview.json + interview.txt
-uv run captions.py transcribe interview.mp4 --txt
-
-# 2. Edit interview.txt (fix names, capitalization, wording; [H:MM:SS] lines are ignored if present)
-
-# 3. Re-apply timings → writes interview_updated.json next to interview.json
-python3 captions.py apply-edits interview.json interview.txt
+python3 captions.py apply-edits ORIGINAL.json EDITED_FILE [-o OUTPUT.json] [--premiere-language CODE] [--srt]
 ```
 
-- Equal words keep their original timestamps with the edited spelling/capitalization.
-- Replaced words evenly share the original time span of the replaced words.
-- Deleted words are removed; inserted words get synthesized timestamps from the surrounding gap.
-- Note: `--client-txt` outputs an SRT-formatted file for legacy workflows; convert edited SRT-style files with `to-premiere` (which estimates word timing within each cue) rather than `apply-edits`.
+### `apply-edits` options
+
+| Option | Default | Description |
+|---|---|---|
+| `-o` / `--output` | `<original_stem>_updated.json` next to `ORIGINAL.json` | Output `.json` file path or destination directory |
+| `--premiere-language` | Original JSON's `language` | Override Premiere language metadata (e.g. `de-de`—handy if older transcripts were tagged `en-us`) |
+| `--srt` | Off | Also write a matching standard `.srt` next to the updated JSON |
+
+### `apply-edits` examples
+
+```bash
+# Merge a client-corrected SRT into the original word-timed JSON (auto-strips SRT numbers/timecodes)
+python3 captions.py apply-edits interview.json interview_corrected.srt
+
+# Override Premiere language to German, save to a specific file, and also regenerate an .srt
+python3 captions.py apply-edits interview.json interview_corrected.srt \
+  --premiere-language de-de -o exports/interview_final.json --srt
+
+# Merge edits from a plain-text file (e.g. generated with `transcribe --txt`)
+python3 captions.py apply-edits interview.json interview_edited.txt
+```
+
+How timings are merged:
+
+- **Unchanged words** keep their exact original start/duration timestamps while adopting the client's updated capitalization and punctuation (including updated sentence boundaries).
+- **Replaced words** evenly share the exact time span of the original words they replaced.
+- **Deleted words** are removed.
+- **Inserted words** are placed cleanly into the surrounding silence gap without overlapping neighboring words.
+- Original speaker metadata is preserved, and the command prints a summary (`unchanged`, `replaced`, `inserted`, `deleted`) so you can verify the alignment at a glance.
+
+> **When to use `apply-edits` vs `to-premiere`:**
+> - Use **`apply-edits`** whenever you have the original word-timed `.json` + a client-edited `.srt`/`.txt` → **keeps exact per-word timings**.
+> - Use **`to-premiere`** when you *only* have a standalone `.srt`/`.vtt`/timeline file (no original `.json`) → **estimates word timings evenly within each cue**.
 
 ---
 
